@@ -21,7 +21,8 @@ use crate::{
 const URL_CHECK_TIMEOUT_SECS: u64 = 10;
 /// Cache TTL in seconds. Must match the `time` value on `perform_url_check`.
 const URL_CACHE_TTL_SECS: u64 = 300;
-const HTTP_STATUS_METHOD_NOT_ALLOWED: u16 = 405;
+/// Statuses on a HEAD request that make the check retry with GET.
+const HEAD_FALLBACK_STATUSES: [u16; 4] = [401, 403, 405, 501];
 const HTTP_STATUS_BAD_REQUEST: u16 = 400;
 
 // `#[cached(time = ...)]` requires a literal; keep it equal to URL_CACHE_TTL_SECS.
@@ -212,16 +213,8 @@ async fn perform_url_check(
 ) -> Return<UrlCheckResult> {
     let check_result = fetch_url_status(&strategy, &url, &url_type).await;
 
-    if check_result.status == HTTP_STATUS_METHOD_NOT_ALLOWED {
-        if let Some(fallback) = method_not_allowed_fallback(&strategy) {
-            return Box::pin(perform_url_check(
-                fallback,
-                url,
-                url_type,
-                _parsed_url,
-            ))
-            .await;
-        }
+    if let Some(fallback) = head_rejected_fallback(&strategy, check_result.status) {
+        return Box::pin(perform_url_check(fallback, url, url_type, _parsed_url)).await;
     }
 
     Return::new(check_result)
@@ -282,10 +275,15 @@ async fn execute_http_check(
     Ok(response.status().as_u16())
 }
 
-fn method_not_allowed_fallback(strategy: &UrlRequestStrategy) -> Option<UrlRequestStrategy> {
+fn head_rejected_fallback(
+    strategy: &UrlRequestStrategy,
+    status: u16,
+) -> Option<UrlRequestStrategy> {
     match strategy {
-        UrlRequestStrategy::HttpHead => Some(UrlRequestStrategy::HttpGet),
-        UrlRequestStrategy::HttpGet | UrlRequestStrategy::OgcGetCapabilities(_) => None,
+        UrlRequestStrategy::HttpHead if HEAD_FALLBACK_STATUSES.contains(&status) => {
+            Some(UrlRequestStrategy::HttpGet)
+        }
+        _ => None,
     }
 }
 
@@ -335,5 +333,67 @@ mod tests {
             &mqa_graph,
             include_str!("../tests/data/mqa_event.ttl"),
         );
+    }
+
+    #[test]
+    fn head_falls_back_to_get_on_401() {
+        assert_eq!(
+            head_rejected_fallback(&UrlRequestStrategy::HttpHead, 401),
+            Some(UrlRequestStrategy::HttpGet)
+        );
+    }
+
+    #[test]
+    fn head_falls_back_to_get_on_403() {
+        assert_eq!(
+            head_rejected_fallback(&UrlRequestStrategy::HttpHead, 403),
+            Some(UrlRequestStrategy::HttpGet)
+        );
+    }
+
+    #[test]
+    fn head_falls_back_to_get_on_405() {
+        assert_eq!(
+            head_rejected_fallback(&UrlRequestStrategy::HttpHead, 405),
+            Some(UrlRequestStrategy::HttpGet)
+        );
+    }
+
+    #[test]
+    fn head_falls_back_to_get_on_501() {
+        assert_eq!(
+            head_rejected_fallback(&UrlRequestStrategy::HttpHead, 501),
+            Some(UrlRequestStrategy::HttpGet)
+        );
+    }
+
+    #[test]
+    fn head_keeps_result_on_other_statuses() {
+        for status in [200, 204, 301, 400, 404, 410, 500, 502, 503] {
+            assert_eq!(
+                head_rejected_fallback(&UrlRequestStrategy::HttpHead, status),
+                None,
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_and_ogc_never_fall_back() {
+        let strategies = [
+            UrlRequestStrategy::HttpGet,
+            UrlRequestStrategy::OgcGetCapabilities(OgcService::Wms),
+            UrlRequestStrategy::OgcGetCapabilities(OgcService::Wfs),
+            UrlRequestStrategy::OgcGetCapabilities(OgcService::Wcs),
+        ];
+        for strategy in strategies {
+            for status in HEAD_FALLBACK_STATUSES {
+                assert_eq!(
+                    head_rejected_fallback(&strategy, status),
+                    None,
+                    "{strategy:?} {status}"
+                );
+            }
+        }
     }
 }
